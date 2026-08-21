@@ -11,9 +11,7 @@
 #   cd libdragon && ./build.sh
 #   export N64_INST=/opt/libdragon
 #
-# No local toolchain? libdragon ships an official Docker wrapper:
-#
-#   npm i -g libdragon && libdragon init && libdragon make
+# No local toolchain? Use tools/build-docker.sh instead -- it needs only Docker.
 set -euo pipefail
 
 if [ -z "${N64_INST:-}" ]; then
@@ -27,11 +25,9 @@ the result:
     cd libdragon && ./build.sh
     export N64_INST=/opt/libdragon
 
-Or use libdragon's official Docker wrapper, which needs no local toolchain:
+Or build with Docker instead, which needs no local toolchain:
 
-    npm i -g libdragon
-    libdragon init
-    libdragon make
+    ../../tools/build-docker.sh
 EOF
     exit 1
 fi

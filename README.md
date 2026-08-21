@@ -40,7 +40,7 @@ internet, over IPv6.
 | **Console** | Original N64, or an FPGA console (tested on ModRetro M64) |
 | **Cable** | USB-C **data** cable from the cart to your computer |
 | **Host** | Anything running Python 3.10+ — laptop, Raspberry Pi, mini PC |
-| **Toolchain** | [libdragon](https://github.com/DragonMinded/libdragon) (`preview` branch) |
+| **Toolchain** | [libdragon](https://github.com/DragonMinded/libdragon) (`preview` branch) — or just Docker |
 
 The host machine is your network adapter. It needs to be connected to the
 console by USB and to have internet itself — so a Pi on your Wi-Fi works just as
@@ -71,10 +71,25 @@ same serial port:
 
 ### 2. Build and flash the example
 
+With libdragon installed:
+
 ```bash
 export N64_INST=/opt/libdragon        # wherever you installed libdragon
 cd examples/hello-net
 ../../tools/build.sh
+```
+
+Or with **no toolchain at all** — only Docker. The first run builds a local
+image (a few minutes), every run after is fast:
+
+```bash
+cd examples/hello-net
+../../tools/build-docker.sh
+```
+
+Then flash it:
+
+```bash
 sc64deployer upload --reboot hello-net.z64
 ```
 
@@ -242,6 +257,12 @@ a ROM you did not write.
   is not reachable from the N64 side of the machine, so it cannot help here.
 - **Existing commercial games cannot use this.** They have no networking code;
   a transport cannot add a capability the ROM does not have.
+- **Docker on Apple Silicon / ARM.** The official libdragon image is published
+  for `linux/amd64` only, so a plain `docker pull` fails with "no matching
+  manifest". `build-docker.sh` passes `--platform linux/amd64` and runs it under
+  emulation, which works but makes the first build slow. Note also that the
+  official image ships only the cross-toolchain — libdragon itself is not in it,
+  which is why `build-docker.sh` derives its own image.
 - **Occasional stalls above ~16 KiB.** The host FTDI driver sometimes drops the
   stream mid-transfer, always on an exact FTDI packet boundary. `SC64Link`
   detects it and reopens the port automatically. Roughly 1 in 137 large
