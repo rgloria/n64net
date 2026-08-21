@@ -243,11 +243,30 @@ cd host && .venv/bin/python bridge.py --selftest
 ## Security
 
 `bridge.py` opens TCP connections **from your computer** on the console's
-instruction. Without `--allow`, a ROM can reach any address your machine can,
-including your LAN. It prints a warning when you run it that way.
+instruction. A ROM could otherwise reach anything your machine can, including
+your LAN — so the bridge **refuses to start without an explicit allowlist**:
 
-Pass `--allow HOST:PORT` (repeatable) to restrict it. Do that whenever you run
-a ROM you did not write.
+```
+$ bridge.py
+bridge.py: error: no destinations permitted.
+
+bridge.py opens TCP connections FROM THIS MACHINE on the console's
+instruction, so it will not start without an explicit allowlist:
+
+    bridge.py --allow example.com:80 --allow 127.0.0.1:9999
+```
+
+`--allow HOST:PORT` is repeatable, and each value is validated at startup —
+a missing port, a non-numeric port, or one outside 1–65535 is rejected before
+the bridge opens anything. Hosts are compared case-insensitively, so
+`EXAMPLE.COM:80` cannot slip past an entry of `example.com:80`. IPv6 literals
+must be bracketed: `[::1]:9999`.
+
+To lift the restriction entirely — only sensible for a ROM you wrote yourself:
+
+```bash
+bridge.py --allow-any        # logs a warning on every start
+```
 
 ---
 

@@ -64,6 +64,10 @@ from `CONNECT` until `CLOSE` or `CLOSED`.
 - **`PING` is not a network ping.** It round-trips through the bridge process
   only, so it measures the cart link plus the host software — about 2.9 ms in
   practice, against a 2.4 ms bare-link floor. It tells you the bridge is alive.
+- **`CONNECT` targets are validated and allowlisted** by the bridge before any
+  socket is opened. A refused target comes back as `ERROR` with
+  `not in allowlist`; a malformed one as `ERROR` with `expected HOST:PORT`.
+  Neither closes the link, so a ROM can recover and try something else.
 - **Unknown opcodes are skipped**, not fatal. The framing stays valid because
   the length field is always present.
 

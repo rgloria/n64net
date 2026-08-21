@@ -39,6 +39,39 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def parse_target(entry: str) -> tuple[str, int]:
+    """Validate and normalise one "host:port" string.
+
+    Used for both --allow values and the console's CONNECT payloads, so the two
+    normalise identically -- otherwise "EXAMPLE.COM:80" would slip past an
+    allowlist entry of "example.com:80".
+
+    IPv6 literals must be bracketed, "[::1]:80", since a bare "::1:80" cannot be
+    split unambiguously.
+    """
+    entry = entry.strip()
+    host, sep, port = entry.rpartition(":")
+
+    if not sep or not host:
+        raise ValueError(f"bad target {entry!r}: expected HOST:PORT")
+
+    try:
+        port_num = int(port)
+    except ValueError:
+        raise ValueError(f"bad target {entry!r}: port {port!r} is not a number")
+
+    if not 1 <= port_num <= 65535:
+        raise ValueError(f"bad target {entry!r}: port {port_num} out of range 1-65535")
+
+    host = host.lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]                     # unwrap IPv6 literal
+    if not host:
+        raise ValueError(f"bad target {entry!r}: empty host")
+
+    return host, port_num
+
+
 class Connection:
     def __init__(self, handle: int, sock: socket.socket):
         self.handle = handle
@@ -47,7 +80,9 @@ class Connection:
 
 
 class Bridge:
-    def __init__(self, link, allow: list[str] | None = None):
+    def __init__(self, link, allow: set[tuple[str, int]] | None = None):
+        """allow is a set of (host, port). None means "any" and is only
+        reachable via an explicit --allow-any on the command line."""
         self.link = link
         self.allow = allow
         self.conns: dict[int, Connection] = {}
@@ -158,23 +193,27 @@ class Bridge:
         log(f"h{handle}: {reason}")
         self.queue_tx(P.Message(P.OP_ERROR, handle, reason.encode()[:P.MAX_PAYLOAD]))
 
-    def permitted(self, target: str) -> bool:
-        return self.allow is None or target in self.allow
+    def permitted(self, host: str, port: int) -> bool:
+        """self.allow is None only when --allow-any was passed explicitly."""
+        return self.allow is None or (host, port) in self.allow
 
     def do_connect(self, msg: P.Message) -> None:
-        target = msg.payload.decode("utf-8", "replace")
+        raw = msg.payload.decode("utf-8", "replace")
         if msg.handle in self.conns:
             return self.fail(msg.handle, "handle already in use")
-        if ":" not in target:
-            return self.fail(msg.handle, f"bad target {target!r}, want host:port")
-        if not self.permitted(target):
-            return self.fail(msg.handle, f"{target} not in allowlist")
 
-        host, _, port = target.rpartition(":")
         try:
-            sock = socket.create_connection((host, int(port)), CONNECT_TIMEOUT)
-        except (OSError, ValueError) as exc:
-            return self.fail(msg.handle, f"connect {target} failed: {exc}")
+            host, port = parse_target(raw)
+        except ValueError as exc:
+            return self.fail(msg.handle, str(exc))
+
+        if not self.permitted(host, port):
+            return self.fail(msg.handle, f"{host}:{port} not in allowlist")
+
+        try:
+            sock = socket.create_connection((host, port), CONNECT_TIMEOUT)
+        except OSError as exc:
+            return self.fail(msg.handle, f"connect {host}:{port} failed: {exc}")
 
         conn = Connection(msg.handle, sock)
         with self.lock:
@@ -251,12 +290,24 @@ class FakeLink:
     def __init__(self):
         self.to_n64: queue.Queue[bytes] = queue.Queue()
         self.from_n64: queue.Queue[bytes] = queue.Queue()
+        self.closed = False
 
     def send(self, packet: bytes) -> None:
         self.to_n64.put(packet)
 
     def recv(self) -> bytes:
-        return self.from_n64.get()
+        # Poll rather than block forever, so close() can retire the rx thread.
+        # A daemon thread parked in a blocking get() gets killed mid-print at
+        # interpreter shutdown, which aborts the process after the tests pass.
+        while not self.closed:
+            try:
+                return self.from_n64.get(timeout=0.05)
+            except queue.Empty:
+                continue
+        raise LinkError("fake link closed")
+
+    def close(self) -> None:
+        self.closed = True
 
     # test-side helpers
     def n64_sends(self, *messages: P.Message) -> None:
@@ -264,6 +315,13 @@ class FakeLink:
 
     def n64_receives(self, timeout: float = 5.0) -> list[P.Message]:
         return P.decode_all(self.to_n64.get(timeout=timeout))
+
+
+def stop(bridge: "Bridge", link: "FakeLink") -> None:
+    """Retire a test bridge's threads before the interpreter shuts down."""
+    bridge.running = False
+    link.close()
+    time.sleep(0.2)
 
 
 def selftest() -> int:
@@ -298,6 +356,19 @@ def selftest() -> int:
     parts = P.split_payload(P.OP_DATA, 0, b"y" * 20000)
     check("split_payload chunks", sum(len(p.payload) for p in parts) == 20000
           and all(len(p.encode()) <= P.MAX_PACKET for p in parts))
+
+    print("target parsing")
+    check("host:port", parse_target("Example.COM:80") == ("example.com", 80),
+          "also lowercases the host")
+    check("ipv6 literal unwrapped", parse_target("[::1]:9999") == ("::1", 9999))
+    for bad, why in [("example.com", "no port"), ("example.com:http", "port not a number"),
+                     ("example.com:0", "port out of range"),
+                     ("example.com:70000", "port out of range"), (":80", "empty host")]:
+        try:
+            parse_target(bad)
+            check(f"rejects {bad!r} ({why})", False)
+        except ValueError:
+            check(f"rejects {bad!r} ({why})", True)
 
     print("bridge against loopback TCP")
     server = socket.socket()
@@ -343,8 +414,48 @@ def selftest() -> int:
     check("refused connect reports ERROR",
           got and got[0].opcode == P.OP_ERROR, f"got {got}")
 
-    bridge.running = False
+    link.n64_sends(P.Message(P.OP_CONNECT, 3, b"not-a-target"))
+    got = link.n64_receives()
+    check("malformed target reports ERROR",
+          got and got[0].opcode == P.OP_ERROR, f"got {got}")
+
+    stop(bridge, link)
     server.close()
+
+    print("allowlist enforcement")
+    gated_link = FakeLink()
+    gated = Bridge(gated_link, allow={("127.0.0.1", port)})
+    threading.Thread(target=gated.tx_loop, daemon=True).start()
+    threading.Thread(target=gated.rx_loop, daemon=True).start()
+
+    # A destination that is NOT on the list must never reach a socket.
+    gated_link.n64_sends(P.Message(P.OP_CONNECT, 0, b"example.com:80"))
+    got = gated_link.n64_receives()
+    blocked = (got and got[0].opcode == P.OP_ERROR
+               and b"not in allowlist" in got[0].payload)
+    check("blocks a destination not on the list", blocked, f"got {got}")
+
+    # Case differences must not defeat the list.
+    gated_link.n64_sends(P.Message(P.OP_CONNECT, 1, b"EXAMPLE.COM:80"))
+    got = gated_link.n64_receives()
+    check("blocks it in a different case",
+          got and got[0].opcode == P.OP_ERROR, f"got {got}")
+
+    # And a listed destination must still work.
+    server2 = socket.socket()
+    server2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server2.bind(("127.0.0.1", port))
+    server2.listen(1)
+    threading.Thread(target=lambda: server2.accept(), daemon=True).start()
+
+    gated_link.n64_sends(
+        P.Message(P.OP_CONNECT, 2, f"127.0.0.1:{port}".encode()))
+    got = gated_link.n64_receives()
+    check("permits a destination on the list",
+          got and got[0].opcode == P.OP_CONNECTED, f"got {got}")
+
+    stop(gated, gated_link)
+    server2.close()
 
     print(f"\n{'all checks passed' if not failures else f'{failures} FAILED'}")
     return 1 if failures else 0
@@ -355,22 +466,47 @@ def main() -> None:
     ap.add_argument("--selftest", action="store_true",
                     help="run the loopback test suite, no hardware needed")
     ap.add_argument("--port", default=None, help="serial port (auto-detected)")
-    ap.add_argument("--allow", action="append", default=None,
-                    metavar="HOST:PORT",
-                    help="restrict the ROM to these targets (repeatable). "
-                         "Without it the ROM may open any TCP address.")
+    ap.add_argument("--allow", action="append", default=[], metavar="HOST:PORT",
+                    help="permit this destination (repeatable). Required, "
+                         "unless --allow-any is given.")
+    ap.add_argument("--allow-any", action="store_true",
+                    help="permit ANY destination reachable from this machine, "
+                         "including your LAN. Only for ROMs you wrote yourself.")
     args = ap.parse_args()
 
     if args.selftest:
         sys.exit(selftest())
 
-    if args.allow is None:
-        log("warning: no --allow given; the ROM may open any TCP address")
+    if args.allow and args.allow_any:
+        ap.error("--allow and --allow-any are mutually exclusive")
+
+    if not args.allow and not args.allow_any:
+        ap.error(
+            "no destinations permitted.\n\n"
+            "bridge.py opens TCP connections FROM THIS MACHINE on the console's\n"
+            "instruction, so it will not start without an explicit allowlist:\n\n"
+            "    bridge.py --allow example.com:80 --allow 127.0.0.1:9999\n\n"
+            "To permit everything -- only sensible for a ROM you wrote yourself:\n\n"
+            "    bridge.py --allow-any")
+
+    allow = None
+    if not args.allow_any:
+        allow = set()
+        for entry in args.allow:
+            try:
+                allow.add(parse_target(entry))
+            except ValueError as exc:
+                ap.error(f"--allow: {exc}")
 
     with SC64Link(args.port) as link:
         link.reset()
+        if allow is None:
+            log("WARNING: --allow-any -- this ROM may reach any address, "
+                "including your LAN")
+        else:
+            log(f"allowlist: {', '.join(f'{h}:{p}' for h, p in sorted(allow))}")
         log(f"bridge up on {link.port}")
-        Bridge(link, args.allow).run()
+        Bridge(link, allow).run()
 
 
 if __name__ == "__main__":
