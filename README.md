@@ -187,6 +187,67 @@ emulates PI timing rather than reproducing it, so its numbers are its own. See
 
 ---
 
+## Two consoles: netplay-pong
+
+`examples/netplay-pong` is two N64s playing each other:
+
+```
+N64 A -- SC64 -- bridge.py --\
+                              relay.py
+N64 B -- SC64 -- bridge.py --/
+```
+
+It uses **delay-based lockstep**, which is the model this link can afford. Only
+inputs cross the wire, never game state — both consoles run the same
+deterministic simulation over the same inputs and arrive at the same world.
+That is **6 bytes per frame** instead of a world snapshot, against a budget of
+~137 bytes round-tripped per frame.
+
+Local input is applied `INPUT_DELAY` frames in the future, giving the peer's
+input that long to arrive. The first few frames use neutral input on both
+sides, so a match self-starts with no handshake.
+
+Determinism is the whole game. The simulation is integer-only: no floats, no
+uninitialised state, and the RNG advances only inside the simulation step so
+both consoles consume identical values in identical order. The two sides
+exchange a state checksum every 60 frames and print `DESYNC` if they ever
+diverge, rather than quietly drifting into different matches.
+
+### Running it
+
+On the machine hosting the match:
+
+```bash
+python3 host/relay.py --port 7777
+```
+
+Then on each console's host, pointing the ROM at the relay:
+
+```bash
+cd examples/netplay-pong && ../../tools/build-docker.sh RELAY=192.168.1.50:7777
+sc64deployer upload --reboot netplay-pong.z64
+python3 host/bridge.py --allow 192.168.1.50:7777
+```
+
+### Only have one console?
+
+`host/virtual_player.py` joins as the second player, so you can run the whole
+netplay path with one console:
+
+```bash
+python3 host/relay.py &
+python3 host/virtual_player.py --style sweep     # or idle, or jitter
+```
+
+It is an *input source*, not a second simulation — it does not model the ball,
+so it cannot chase it, and it cannot detect desync. Only two real consoles can
+do that.
+
+Verified at a sustained **60 fps** with a console and a virtual player, and the
+match recovers on its own when a peer drops and rejoins.
+
+---
+
 ## No more power cycling
 
 Normally, flashing a new ROM means reaching for the power switch. `sc64deployer
@@ -222,11 +283,14 @@ host/                 host-side, pure Python
   netproto.py           bridge wire protocol + codec
   bridge.py             the bridge itself (--selftest needs no hardware)
   echo_server.py        TCP echo target for testing
+  relay.py              match relay for netplay-pong
+  virtual_player.py     stand-in second player (one-console setups)
   benchmark.py          measure your link
   stall_probe.py        large-transfer stall hunt
 examples/
   hello-net/            six-step end-to-end test
   echo-benchmark/       echo ROM for benchmark.py
+  netplay-pong/         two consoles playing each other
 docs/
   protocol.md           wire protocol specification
   link-budget.md        measured performance and methodology

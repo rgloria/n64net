@@ -215,6 +215,15 @@ class Bridge:
         except OSError as exc:
             return self.fail(msg.handle, f"connect {host}:{port} failed: {exc}")
 
+        # create_connection leaves its timeout ON the socket, so a quiet
+        # connection would raise socket.timeout in socket_reader and be
+        # reported as "remote closed". CONNECT_TIMEOUT bounds connecting, not
+        # the life of the session -- a lobby waiting for a second player is
+        # idle for as long as it likes.
+        sock.settimeout(None)
+        # Inputs are tiny and latency-sensitive; do not sit in Nagle's buffer.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
         conn = Connection(msg.handle, sock)
         with self.lock:
             self.conns[msg.handle] = conn
@@ -397,6 +406,14 @@ def selftest() -> int:
     got = link.n64_receives()
     check("CONNECT acknowledged", got and got[0].opcode == P.OP_CONNECTED,
           f"got {got}")
+
+    # Regression: create_connection leaves its timeout on the socket, which
+    # made socket_reader report "remote closed" after 10 idle seconds and broke
+    # any long-lived session. Assert it is cleared rather than waiting 10s.
+    sock_obj = bridge.conns.get(1)
+    check("connected socket has no read timeout",
+          sock_obj is not None and sock_obj.sock.gettimeout() is None,
+          f"timeout={sock_obj.sock.gettimeout() if sock_obj else 'no conn'}")
 
     link.n64_sends(P.Message(P.OP_SEND, 1, b"ping over tcp"))
     got = link.n64_receives()
