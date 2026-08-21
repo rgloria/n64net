@@ -1,0 +1,23 @@
+# Build output
+build/
+*.z64
+*.elf
+*.o
+*.d
+*.map
+*.sym
+*.stripped
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Host tool logs
+*.log
+stall_log.txt
+
+# macOS
+.DS_Store
+._*
