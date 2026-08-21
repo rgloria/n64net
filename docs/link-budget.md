@@ -51,6 +51,18 @@ ceiling; past that, larger packets buy nothing but latency.
 At 4 bytes per exchange, **82% of capacity is lost to overhead**. Batch small
 messages; keep bulk transfers near 1 KiB.
 
+```mermaid
+xychart-beta
+    title "Effective throughput vs payload size"
+    x-axis ["4 B", "64 B", "256 B", "1 KiB", "4 KiB", "16 KiB", "32 KiB", "64 KiB"]
+    y-axis "KiB/s (both directions)" 0 --> 20
+    line [3.3, 14.1, 17.2, 18.2, 18.6, 18.7, 18.7, 18.7]
+```
+
+The curve is the whole design argument: it climbs steeply out of the
+overhead-dominated region, then flattens hard. Everything to the right of
+1 KiB is latency you pay for no extra bandwidth.
+
 ## End-to-end overhead
 
 The figures above are a bare echo ROM. Through the full stack — framed
